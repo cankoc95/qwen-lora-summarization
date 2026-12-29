@@ -18,14 +18,14 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 # Hyperparameters
 per_gpu_batch_size = 16 # Use 1 for debugging on mac
-grad_accumulation_steps = 8  # Set to 1 to disable it. Helps simulate a larger global batch = (per_gpu_batch * world_size * grad_accumulation_step)
+grad_accumulation_steps = 2  # Effective batch = per_gpu_batch_size * world_size * accumulation steps.
 max_seq_len = 1280  # Use 512 for debugging on mac
-num_epochs = 20
-learning_rate = 1e-5
+num_epochs = 5
+learning_rate = 1e-4
 weight_decay = 0.01
 max_grad_norm = 1
 warmup_fraction = 0.05
-eval_interval = 100  # Optimizer updates within each epoch.
+eval_interval = 50  # Optimizer updates within each epoch.
 
 # Inits
 model_name = "Qwen/Qwen2.5-0.5B-Instruct"
