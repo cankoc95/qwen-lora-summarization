@@ -8,25 +8,16 @@ HF_USER_MARKER = "user"
 HF_ASSISTANT_MARKER = "assistant"
 
 def handle_eval_mode(func):
-    """Decorator that handles turning on eval mode for inference"""
+    """Run inference in eval mode and restore the caller's mode, even on failure."""
     @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        model = None
-        if args:    
-            model = args[0]
-        elif kwargs:
-            model = kwargs["model"]
-        if model:
-            recover_train_mode = False
-            if model.train:
-                recover_train_mode = True
-                model.eval()
+    def wrapper(model, *args, **kwargs):
+        was_training = model.training
+        try:
+            model.eval()
+            return func(model, *args, **kwargs)
+        finally:
+            model.train(was_training)
 
-        result = func(*args, **kwargs)
-
-        if model and recover_train_mode:
-            model.train()
-        return result
     return wrapper
 
 @handle_eval_mode
