@@ -6,6 +6,7 @@ from dataset import SamSumDataset, collate_fn
 import os
 import pathlib
 import math
+from contextlib import nullcontext
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 from peft import LoraConfig, get_peft_model, TaskType
@@ -117,24 +118,23 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
     for step, batch in enumerate(train_data_loader):
         # Transfer data to device
         batch = {k: v.to(device) for k, v in batch.items()}
-        # Evaluate the loss
-        outputs = model(input_ids=batch["input_ids"],
-                        attention_mask=batch["attention_mask"],
-                        labels=batch["labels"]
-                        )
-        loss = outputs.loss
-        interval_loss += loss.item() # Unscaled loss. Needed for printing the losses later.
-        # A window is the group of microbatches contributing to one optimizer update.
-        # With 461 batches and 8 accumulation steps, the last window starts at
-        # index 456. Divide all five losses in that window by 5, including the first.
-        window_start = (step // grad_acc_steps) * grad_acc_steps
-        window_size = min(grad_acc_steps, num_batches - window_start)
-        loss = loss / window_size
-        loss.backward()
+        # Synchronize on the last backward pass of each window, including a short
+        # final window. DDP requires the forward pass inside no_sync() as well.
+        should_update = (step + 1) % grad_acc_steps == 0 or step + 1 == num_batches
+        with model.no_sync() if ddp and not should_update else nullcontext():
+            loss = model(**batch).loss
+            interval_loss += loss.item() # Unscaled loss. Needed for printing the losses later.
+            # A window is the group of microbatches contributing to one optimizer update.
+            # With 461 batches and 8 accumulation steps, the last window starts at
+            # index 456. Divide all five losses in that window by 5, including the first.
+            window_start = (step // grad_acc_steps) * grad_acc_steps
+            window_size = min(grad_acc_steps, num_batches - window_start)
+            loss = loss / window_size
+            loss.backward()
 
         # Apply the final partial window before the epoch ends. This keeps the
         # update count in sync with the scheduler's ceil(num_batches / grad_acc_steps).
-        if (step + 1) % grad_acc_steps == 0 or step + 1 == num_batches:
+        if should_update:
             clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
             scheduler.step()
