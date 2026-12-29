@@ -2,6 +2,7 @@
 #
 
 from dataset import SamSumDataset, collate_fn
+from compare_summaries import generate_pairs, save_comparison
 
 import os
 import pathlib
@@ -67,6 +68,7 @@ if ddp:
     master_process = rank == 0 # this process will do logging, checkpointing etc.
     seed_offset = rank # each process gets a different seed
 else:
+    rank = 0
     world_size = 1
     master_process = True
     seed_offset = 0
@@ -185,6 +187,7 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
             if "eval/loss" in metrics:
                 metrics["eval/perplexity"] = math.exp(val_loss)
             run.log(metrics, step=global_step, commit=True)
+    return val_loss
 
 def main():
     print(f"Model name {model_name}, device {device} and dtype {ptdtype}")
@@ -250,11 +253,19 @@ def main():
 
     print("Starting training...")
     with tracking_run(lora_config) as run:
+        # Before the first update the freshly initialized LoRA contribution is zero.
+        baseline = evaluate(model, val_dl, device)
+        if master_process:
+            print(f"Base validation loss: {baseline:.4f}")
+        if run is not None:
+            run.log({"epoch": 0, "eval/loss": baseline, "eval/perplexity": math.exp(baseline)},
+                    step=0, commit=True)
+        best_loss = math.inf
         for epoch in range(1, num_epochs + 1):
             if ddp:
                 train_sampler.set_epoch(epoch)
-            train_one_epoch(model, optimizer, scheduler, train_dl, val_dl, device,
-                            epoch, grad_accumulation_steps, run=run)
+            val_loss = train_one_epoch(model, optimizer, scheduler, train_dl, val_dl, device,
+                                       epoch, grad_accumulation_steps, run=run)
 
             if master_process:
                 save_dir = f"{checkpoint_dir}/qwen2.5-0.5b-samsum-lora-ddp-epoch{epoch}"
@@ -262,6 +273,30 @@ def main():
                 adapter.save_pretrained(save_dir)
                 tokenizer.save_pretrained(save_dir)
                 print(f"Saved model and tokenizer to {save_dir}")
+                if val_loss < best_loss:
+                    best_loss = val_loss
+                    (checkpoint_dir / "best.txt").write_text(pathlib.Path(save_dir).name + "\n")
+                    print(f"Best epoch so far: {epoch} (validation loss {best_loss:.4f})")
+                    if run is not None:
+                        run.summary.update({"best_epoch": epoch, "best_eval_loss": best_loss})
+
+        # Wait for rank zero to finish writing the selected epoch checkpoint.
+        if ddp:
+            dist.barrier(device_ids=[local_rank])
+        adapter = model.module if ddp else model
+        best_dir = checkpoint_dir / (checkpoint_dir / "best.txt").read_text().strip()
+        adapter.load_adapter(str(best_dir), adapter_name="best")
+        adapter.set_adapter("best")
+        examples = list(val_ds.data.select(range(rank, len(val_ds), world_size)))
+        rows = generate_pairs(adapter, tokenizer, examples)
+        if ddp:
+            shards = [None] * world_size
+            dist.all_gather_object(shards, rows)
+            rows = [row for shard in shards for row in shard]
+        if master_process:
+            metrics = save_comparison(rows, best_dir)
+            if run is not None:
+                run.summary.update(metrics)
 
     if ddp:
         dist.destroy_process_group()

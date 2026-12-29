@@ -26,5 +26,12 @@ Both losses average over supervised tokens across all workers. Training loss
 covers the latest accumulation window. For a direct comparison, select
 `train/loss` and `eval/loss` in the same W&B line panel.
 
+Validation at step zero measures the untrained adapter. `checkpoints/best.txt`
+identifies the epoch checkpoint with the lowest end-of-epoch validation loss.
+After training, both GPUs compare the original model and that adapter using
+greedy decoding on the validation set. The selected checkpoint directory
+contains `metrics.json` (mean ROUGE F1, empty rate and length) and
+`validation.jsonl` for manual factual review. The test split stays untouched.
+
 ## License
 MIT
