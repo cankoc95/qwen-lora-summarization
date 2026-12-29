@@ -24,7 +24,7 @@ num_epochs = 20
 learning_rate = 1e-5
 weight_decay = 0.01
 max_grad_norm = 1
-eval_interval = 100  # Steps interval for evaluating.
+eval_interval = 100  # Optimizer updates within each epoch.
 
 # Inits
 model_name = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -67,6 +67,7 @@ if ddp:
     master_process = rank == 0 # this process will do logging, checkpointing etc.
     seed_offset = rank # each process gets a different seed
 else:
+    world_size = 1
     master_process = True
     seed_offset = 0
 
@@ -105,13 +106,12 @@ def get_scheduler(num_epochs, training_data_loader, optimizer, grad_acc_steps,):
     num_warmup_steps = int(0.05 * num_training_steps)
     return get_cosine_schedule_with_warmup(optimizer=optimizer, num_warmup_steps=num_warmup_steps, num_training_steps=num_training_steps)
 
-def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loader, device, epoch, grad_acc_steps, world_size=None):
+def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loader, device, epoch, grad_acc_steps):
     # Put model to training mode
     model.train()
-    total_loss = 0.0
-    interval_loss = 0.0
-    total_steps = 0
+    totals = torch.zeros(2, device=device)
     num_batches = len(train_data_loader)
+    updates_per_epoch = math.ceil(num_batches / grad_acc_steps)
     # backward() adds to existing gradients, so start each epoch with a clean slate.
     optimizer.zero_grad()
 
@@ -123,53 +123,36 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
         should_update = (step + 1) % grad_acc_steps == 0 or step + 1 == num_batches
         with model.no_sync() if ddp and not should_update else nullcontext():
             loss = model(**batch).loss
-            interval_loss += loss.item() # Unscaled loss. Needed for printing the losses later.
-            # A window is the group of microbatches contributing to one optimizer update.
-            # With 461 batches and 8 accumulation steps, the last window starts at
-            # index 456. Divide all five losses in that window by 5, including the first.
-            window_start = (step // grad_acc_steps) * grad_acc_steps
-            window_size = min(grad_acc_steps, num_batches - window_start)
-            loss = loss / window_size
-            loss.backward()
+            tokens = record_loss(totals, loss, batch["labels"])
+            # Accumulate token sums: microbatches can have very different target lengths.
+            (loss * tokens).backward()
 
-        # Apply the final partial window before the epoch ends. This keeps the
-        # update count in sync with the scheduler's ceil(num_batches / grad_acc_steps).
-        if should_update:
-            clip_grad_norm_(model.parameters(), max_grad_norm)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad()
+        if not should_update:
+            continue
 
-        total_loss += loss.item() # Scaled down
-        total_steps += 1
+        # global_loss also sums the token count across ranks. DDP averaged the
+        # gradients, so undo that average before dividing by the global token count.
+        train_loss = global_loss(totals)
+        scale = world_size / totals[1]
+        for param in model.parameters():
+            if param.grad is not None:
+                param.grad.mul_(scale)
+        totals.zero_()
 
-        if (step + 1) % eval_interval == 0:
-            # Evaluate validation loss
-            avg_val_loss = evaluate(model=model, val_data_loader=val_data_loader, device=device)
+        clip_grad_norm_(model.parameters(), max_grad_norm, error_if_nonfinite=True)
+        lr = optimizer.param_groups[0]["lr"]
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
 
-            # Evaluate train loss across all gpus.
-            with torch.no_grad():
-                avg_train_loss = torch.tensor(interval_loss / eval_interval, device=device)
-                if ddp:
-                    dist.all_reduce(avg_train_loss, op=dist.ReduceOp.SUM)
-                    avg_train_loss = (avg_train_loss / world_size).item()
-                else:
-                    avg_train_loss = avg_train_loss.item()
-                interval_loss = 0.0
-
+        update = step // grad_acc_steps + 1
+        global_step = (epoch - 1) * updates_per_epoch + update
+        if update % eval_interval == 0 or update == updates_per_epoch:
+            val_loss = evaluate(model, val_data_loader, device)
             if master_process:
-                print(f"Epoch {epoch}, step {step + 1}/{len(train_data_loader)}, train loss {avg_train_loss:.4f}, val loss {avg_val_loss:.4f}")
-
-    # if ddp:
-    #     # Average training loss across all gpus/processes.
-    #     avg_loss = torch.tensor(total_loss / max(total_steps, 1), device=device)
-    #     dist.all_reduce(avg_loss, op=dist.ReduceOp.SUM)
-    #     avg_loss = (avg_loss / world_size).item()
-    # else:
-    #     avg_loss = total_loss / total_steps
-
-    # if master_process:
-    #     print(f"Finished epoch {epoch}, average train loss (across {world_size} GPUs) {avg_loss:.4f}")
+                print(f"Epoch {epoch}, optimizer step {global_step}, train loss {train_loss:.4f}, val loss {val_loss:.4f}")
+        elif master_process and (global_step == 1 or global_step % 10 == 0):
+            print(f"Epoch {epoch}, optimizer step {global_step}, train loss {train_loss:.4f}, lr {lr:.3g}")
 
 def main():
     print(f"Model name {model_name}, device {device} and dtype {ptdtype}")
@@ -238,9 +221,8 @@ def main():
         if ddp:
             # Makes sure the shuffling is done differently in each epoch.
             train_sampler.set_epoch(epoch)
-            train_one_epoch(model=model, optimizer=optimizer, scheduler=scheduler, train_data_loader=train_dl, val_data_loader=val_dl, device=device, epoch=epoch, grad_acc_steps=grad_accumulation_steps, world_size=world_size)
-        else:
-            train_one_epoch(model=model, optimizer=optimizer, scheduler=scheduler, train_data_loader=train_dl, val_data_loader=val_dl, device=device, epoch=epoch, grad_acc_steps=grad_accumulation_steps)
+        train_one_epoch(model, optimizer, scheduler, train_dl, val_dl, device,
+                        epoch, grad_accumulation_steps)
 
         if master_process:
             save_dir = f"{checkpoint_dir}/qwen2.5-0.5b-samsum-lora-ddp-epoch{epoch}"
