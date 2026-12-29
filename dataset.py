@@ -78,6 +78,14 @@ class SamSumDataset(Dataset):
         prefix_len = min(prefix_ids.shape[0], full_ids.shape[0]) # Corner case where max_seq_len < prefix_ids
         labels = full_ids.clone()
         labels[:prefix_len] = -100  # ignores system + user part in cross entropy loss.
+
+        # Truncation must leave at least one target after the causal shift.
+        # Qwen predicts each token from the previous position, so label 0 is unused.
+        assert (labels[1:] != -100).any(), (
+            f"Example {idx} contains no supervised tokens after truncation. "
+            f"Prefix length: {prefix_ids.shape[0]}, max_seq_len: {self.max_seq_len}"
+        )
+
         attention_mask = torch.ones_like(full_ids, dtype=torch.long)
 
         return {"input_ids": full_ids,

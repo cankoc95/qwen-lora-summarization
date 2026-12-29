@@ -5,6 +5,7 @@ from dataset import SamSumDataset, collate_fn
 
 import os
 import pathlib
+import math
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 from peft import LoraConfig, get_peft_model, TaskType
@@ -17,7 +18,7 @@ from datasets import load_dataset, load_from_disk
 # Hyperparameters
 per_gpu_batch_size = 16 # Use 1 for debugging on mac
 grad_accumulation_steps = 8  # Set to 1 to disable it. Helps simulate a larger global batch = (per_gpu_batch * world_size * grad_accumulation_step)
-max_seq_len = 1024  # Use 512 for debugging on mac
+max_seq_len = 1280  # Use 512 for debugging on mac
 num_epochs = 20
 learning_rate = 1e-5
 weight_decay = 0.01
@@ -101,8 +102,9 @@ def evaluate(model, val_data_loader, device):
     model.train()
     return avg_loss
 
-def get_scheduler(num_epochs, training_data_loader, optimizer):
-    num_training_steps = len(training_data_loader) * num_epochs
+def get_scheduler(num_epochs, training_data_loader, optimizer, grad_acc_steps,):
+    updates_per_epoch = math.ceil(len(training_data_loader) / grad_acc_steps)
+    num_training_steps = updates_per_epoch * num_epochs
     num_warmup_steps = int(0.05 * num_training_steps)
     return get_cosine_schedule_with_warmup(optimizer=optimizer, num_warmup_steps=num_warmup_steps, num_training_steps=num_training_steps)
 
@@ -112,6 +114,9 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
     total_loss = 0.0
     interval_loss = 0.0
     total_steps = 0
+    num_batches = len(train_data_loader)
+    # backward() adds to existing gradients, so start each epoch with a clean slate.
+    optimizer.zero_grad()
 
     for step, batch in enumerate(train_data_loader):
         # Transfer data to device
@@ -123,13 +128,17 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
                         )
         loss = outputs.loss
         interval_loss += loss.item() # Unscaled loss. Needed for printing the losses later.
-        # Divide the loss by the gradient accumulation steps before calling backward.
-        # This is to ensure that we correctly simulate a larger batch size (CE loss does an average over the batch dimension).
-        loss = loss / grad_acc_steps
+        # A window is the group of microbatches contributing to one optimizer update.
+        # With 461 batches and 8 accumulation steps, the last window starts at
+        # index 456. Divide all five losses in that window by 5, including the first.
+        window_start = (step // grad_acc_steps) * grad_acc_steps
+        window_size = min(grad_acc_steps, num_batches - window_start)
+        loss = loss / window_size
         loss.backward()
 
-        # Gradient accumulation
-        if (step + 1) % grad_acc_steps == 0:
+        # Apply the final partial window before the epoch ends. This keeps the
+        # update count in sync with the scheduler's ceil(num_batches / grad_acc_steps).
+        if (step + 1) % grad_acc_steps == 0 or step + 1 == num_batches:
             clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
             scheduler.step()
@@ -225,7 +234,8 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     # Scheduler
-    scheduler = get_scheduler(num_epochs=num_epochs, training_data_loader=train_dl, optimizer=optimizer)
+    scheduler = get_scheduler(num_epochs=num_epochs, training_data_loader=train_dl, optimizer=optimizer,
+                              grad_acc_steps=grad_accumulation_steps)
 
     print("Starting training...")
     for epoch in range(1, num_epochs + 1):
