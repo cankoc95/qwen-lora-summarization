@@ -95,37 +95,16 @@ class SamSumDataset(Dataset):
 
     @staticmethod
     def get_example(human: str, assistant: str = None):
-        """ 
-        Separates a given text (with human and assistant (llm) parts) into the template an instruct model (Qwen) understands.
-        For instruct models, we need clear separation between system, user and assistant prompts. The purpose of this function
-        is to build that separation and represent it as a dictionary.
-
-        Eg. the output of the function could look like:
-        [
-            {"role": "system", "content": "You are a helpful assistant."},
-            {"role": "user", "content": "Explain RMSNorm."},
-            {"role": "assistant", "content": "RMSNorm normalizes..."}
-        ]
-
-        This will later on be converted by the tokenizer into input_ids with special tokens separating <system>, <user>, <assistant> parts.
-        """
-        system_var = HF_SYSTEM_MARKER
-        user_var = HF_USER_MARKER
-        assistant_var = HF_ASSISTANT_MARKER
-
-        system_prompt = (
-            "You are a helpful assistant that summarizes given text into brief, clear summaries."
-        )
-        user_prompt = "Summarize the following text:\n\n" + human
-
+        """Build the shared summarization prompt and optional training target."""
         messages_prefix = [
-            {"role": system_var, "content": system_prompt},
-            {"role": user_var, "content": user_prompt},
+            # Omitting this role would let Qwen insert its default system message.
+            {"role": HF_SYSTEM_MARKER, "content": ""},
+            {"role": HF_USER_MARKER, "content": f"Summarize the following conversation:\n\n{human}"},
         ]
 
         messages_full = None
         if assistant is not None:
-            messages_full = messages_prefix + [{"role": assistant_var, "content": assistant},]
+            messages_full = messages_prefix + [{"role": HF_ASSISTANT_MARKER, "content": assistant}]
 
         return messages_prefix, messages_full
 
