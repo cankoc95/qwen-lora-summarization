@@ -10,11 +10,10 @@ from contextlib import nullcontext
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 from peft import LoraConfig, get_peft_model, TaskType
-from torch.utils.data import Dataset, DataLoader, DistributedSampler
+from torch.utils.data import DataLoader, DistributedSampler
 from torch.nn.utils import clip_grad_norm_
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from datasets import load_dataset, load_from_disk
 
 # Hyperparameters
 per_gpu_batch_size = 16 # Use 1 for debugging on mac
@@ -24,6 +23,7 @@ num_epochs = 20
 learning_rate = 1e-5
 weight_decay = 0.01
 max_grad_norm = 1
+warmup_fraction = 0.05
 eval_interval = 100  # Optimizer updates within each epoch.
 
 # Inits
@@ -73,6 +73,28 @@ else:
 
 torch.manual_seed(1719 + seed_offset)
 
+def tracking_run(lora_config):
+    # All ranks participate in metric reduction, but only rank zero writes to W&B.
+    if not master_process or os.getenv("WANDB_MODE") == "disabled":
+        return nullcontext()
+
+    import wandb
+    return wandb.init(
+        project=os.getenv("WANDB_PROJECT", "qwen-lora-summarization"),
+        mode=os.getenv("WANDB_MODE", "offline"),
+        config={
+            "model": model_name, "dataset": "knkarthick/samsum", "dtype": dtype,
+            "epochs": num_epochs, "max_seq_len": max_seq_len, "world_size": world_size,
+            "per_gpu_batch_size": per_gpu_batch_size, "grad_accumulation_steps": grad_accumulation_steps,
+            "effective_batch_size": per_gpu_batch_size * world_size * grad_accumulation_steps,
+            "learning_rate": learning_rate, "weight_decay": weight_decay, "max_grad_norm": max_grad_norm,
+            "eval_interval": eval_interval, "scheduler": "cosine", "warmup_fraction": warmup_fraction,
+            "lora_rank": lora_config.r, "lora_alpha": lora_config.lora_alpha,
+            "lora_dropout": lora_config.lora_dropout, "target_modules": sorted(lora_config.target_modules),
+        },
+    )
+
+
 def record_loss(totals, loss, labels):
     # Qwen averages over supervised tokens after shifting labels. Undo that mean
     # for reporting so short summaries don't get more weight per token.
@@ -103,10 +125,10 @@ def evaluate(model, val_data_loader, device):
 def get_scheduler(num_epochs, training_data_loader, optimizer, grad_acc_steps,):
     updates_per_epoch = math.ceil(len(training_data_loader) / grad_acc_steps)
     num_training_steps = updates_per_epoch * num_epochs
-    num_warmup_steps = int(0.05 * num_training_steps)
+    num_warmup_steps = int(warmup_fraction * num_training_steps)
     return get_cosine_schedule_with_warmup(optimizer=optimizer, num_warmup_steps=num_warmup_steps, num_training_steps=num_training_steps)
 
-def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loader, device, epoch, grad_acc_steps):
+def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loader, device, epoch, grad_acc_steps, run=None):
     # Put model to training mode
     model.train()
     totals = torch.zeros(2, device=device)
@@ -139,7 +161,8 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
                 param.grad.mul_(scale)
         totals.zero_()
 
-        clip_grad_norm_(model.parameters(), max_grad_norm, error_if_nonfinite=True)
+        # Record the pre-clipping norm and the LR actually used for this update.
+        grad_norm = clip_grad_norm_(model.parameters(), max_grad_norm, error_if_nonfinite=True)
         lr = optimizer.param_groups[0]["lr"]
         optimizer.step()
         scheduler.step()
@@ -147,12 +170,21 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
 
         update = step // grad_acc_steps + 1
         global_step = (epoch - 1) * updates_per_epoch + update
+        metrics = {"epoch": epoch, "train/loss": train_loss, "train/learning_rate": lr}
         if update % eval_interval == 0 or update == updates_per_epoch:
             val_loss = evaluate(model, val_data_loader, device)
+            metrics["eval/loss"] = val_loss
             if master_process:
                 print(f"Epoch {epoch}, optimizer step {global_step}, train loss {train_loss:.4f}, val loss {val_loss:.4f}")
         elif master_process and (global_step == 1 or global_step % 10 == 0):
             print(f"Epoch {epoch}, optimizer step {global_step}, train loss {train_loss:.4f}, lr {lr:.3g}")
+
+        if run is not None:
+            metrics["train/grad_norm"] = grad_norm.item()
+            metrics["train/perplexity"] = math.exp(train_loss)
+            if "eval/loss" in metrics:
+                metrics["eval/perplexity"] = math.exp(val_loss)
+            run.log(metrics, step=global_step, commit=True)
 
 def main():
     print(f"Model name {model_name}, device {device} and dtype {ptdtype}")
@@ -172,7 +204,7 @@ def main():
         val_sampler = DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False)
 
         # Load base model. For DDP, set HF device_map to None
-        model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=ptdtype, device_map=None,)
+        model = AutoModelForCausalLM.from_pretrained(model_name, dtype=ptdtype, device_map=None)
 
         train_dl = DataLoader(train_ds, batch_size=per_gpu_batch_size, sampler=train_sampler, collate_fn=lambda b : collate_fn(b, pad_token_id))
         val_dl = DataLoader(val_ds, batch_size=per_gpu_batch_size, sampler=val_sampler, collate_fn=lambda b: collate_fn(b, pad_token_id))
@@ -181,7 +213,7 @@ def main():
         val_dl = DataLoader(val_ds, batch_size=per_gpu_batch_size, shuffle=False, collate_fn=lambda b: collate_fn(b, pad_token_id))
 
         # Load base model
-        model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=ptdtype, device_map={"": device},)
+        model = AutoModelForCausalLM.from_pretrained(model_name, dtype=ptdtype, device_map={"": device})
 
     print(f"Size of data in training data loader {len(train_dl)}, validation data loader {len(val_dl)}")
 
@@ -217,23 +249,19 @@ def main():
                               grad_acc_steps=grad_accumulation_steps)
 
     print("Starting training...")
-    for epoch in range(1, num_epochs + 1):
-        if ddp:
-            # Makes sure the shuffling is done differently in each epoch.
-            train_sampler.set_epoch(epoch)
-        train_one_epoch(model, optimizer, scheduler, train_dl, val_dl, device,
-                        epoch, grad_accumulation_steps)
-
-        if master_process:
-            save_dir = f"{checkpoint_dir}/qwen2.5-0.5b-samsum-lora-ddp-epoch{epoch}"
+    with tracking_run(lora_config) as run:
+        for epoch in range(1, num_epochs + 1):
             if ddp:
-                # Make sure to unwrap DDP by calling .module
-                model.module.save_pretrained(save_dir)
-            else:
-                model.save_pretrained(save_dir)
-            # No change to the tokenizer, but by convention it's simpler to save everything together.
-            tokenizer.save_pretrained(save_dir)
-            print(f"Saved model and tokenizer to {save_dir}")
+                train_sampler.set_epoch(epoch)
+            train_one_epoch(model, optimizer, scheduler, train_dl, val_dl, device,
+                            epoch, grad_accumulation_steps, run=run)
+
+            if master_process:
+                save_dir = f"{checkpoint_dir}/qwen2.5-0.5b-samsum-lora-ddp-epoch{epoch}"
+                adapter = model.module if ddp else model
+                adapter.save_pretrained(save_dir)
+                tokenizer.save_pretrained(save_dir)
+                print(f"Saved model and tokenizer to {save_dir}")
 
     if ddp:
         dist.destroy_process_group()
