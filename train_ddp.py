@@ -71,36 +71,32 @@ else:
 
 torch.manual_seed(1719 + seed_offset)
 
+def record_loss(totals, loss, labels):
+    # Qwen averages over supervised tokens after shifting labels. Undo that mean
+    # for reporting so short summaries don't get more weight per token.
+    tokens = (labels[:, 1:] != -100).sum()
+    totals[0] += loss.detach().float() * tokens
+    totals[1] += tokens
+    return tokens
+
+
+def global_loss(totals):
+    if ddp:
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    return (totals[0] / totals[1]).item()
+
+
 @torch.no_grad()
 def evaluate(model, val_data_loader, device):
     """ Eval function to evaluate model on the validation dataset"""
     model.eval()
-    total_loss = 0.0
-    steps = 0
+    totals = torch.zeros(2, device=device)
     for batch in val_data_loader:
         batch = {k: v.to(device) for k, v in batch.items()}
-        outputs = model(
-            input_ids=batch["input_ids"],
-            attention_mask=batch["attention_mask"],
-            labels=batch["labels"],
-        )
-        total_loss += outputs.loss.item()
-        steps += 1
-
-    if ddp:
-        # Average all the losses from all gpus/processes
-        # Compute total loss and total steps across all gpus. Get average loss by dividing total loss / total steps.
-        # This is a better way to get average loss in case data shards wasn't evenly distributed across all gpus.
-        loss_tensor = torch.tensor(total_loss, device=device)
-        steps_tensor = torch.tensor(steps, device=device)
-        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-        dist.all_reduce(steps_tensor, op=dist.ReduceOp.SUM)
-        avg_loss = (loss_tensor / steps_tensor).item()
-    else:
-        avg_loss = total_loss / steps
+        record_loss(totals, model(**batch).loss, batch["labels"])
 
     model.train()
-    return avg_loss
+    return global_loss(totals)
 
 def get_scheduler(num_epochs, training_data_loader, optimizer, grad_acc_steps,):
     updates_per_epoch = math.ceil(len(training_data_loader) / grad_acc_steps)
