@@ -274,7 +274,7 @@ def train(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
         adapter.load_adapter(str(best_dir), adapter_name="best")
         adapter.set_adapter("best")
         examples = list(val_ds.data.select(range(rank, len(val_ds), world_size)))
-        rows = generate_pairs(adapter, tokenizer, examples)
+        rows = generate_pairs(adapter, tokenizer, examples, batch_size=config.generation_batch_size)
         if ddp:
             shards = [None] * world_size
             dist.all_gather_object(shards, rows)
