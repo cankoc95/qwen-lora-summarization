@@ -1,11 +1,13 @@
 """Run with `uv run python -m unittest test_training` on CPU."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 
 from train_ddp import evaluate, get_scheduler, train_one_epoch
+from config import QWEN_2_5_TRAINING_CONFIG
 
 
 class TinyModel(torch.nn.Module):
@@ -29,8 +31,9 @@ class TrainingTest(unittest.TestCase):
         self.assertAlmostEqual(evaluate(model, batches, "cpu"), reference(combined).loss.item())
 
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        scheduler = get_scheduler(1, batches, optimizer, 2)
-        train_one_epoch(model, optimizer, scheduler, batches, batches, "cpu", 1, 2)
+        config = replace(QWEN_2_5_TRAINING_CONFIG, num_epochs=1, grad_accumulation_steps=2)
+        scheduler = get_scheduler(config, batches, optimizer)
+        train_one_epoch(model, optimizer, scheduler, batches, batches, "cpu", 1, config)
 
         # Two ordinary SGD steps on the concatenated examples, using the same LR schedule.
         for labels, lr in [(combined[:2], 0.01), (combined[2:], 0.005)]:
