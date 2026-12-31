@@ -1,8 +1,10 @@
 """Fine-tune a Qwen LoRA adapter on SAMSum with optional PyTorch DDP."""
 
+import json
 import math
 import os
 from contextlib import nullcontext
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
@@ -40,6 +42,19 @@ def setup_device():
     if device.type == "cuda":
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     return device, dtype
+
+
+def experiment_config(config, lora_config, dtype, world_size):
+    return {
+        **asdict(config), "lora": asdict(lora_config),
+        "world_size": world_size, "dtype": str(dtype).removeprefix("torch."),
+        "effective_batch_size": config.effective_batch_size(world_size),
+    }
+
+
+def checkpoint_path(config, epoch):
+    slug = config.model_name.split("/")[-1].lower()
+    return checkpoint_dir / f"{slug}-samsum-lora-ddp-epoch{epoch}"
 
 
 def tracking_run(config, lora_config, dtype, world_size):
@@ -225,14 +240,16 @@ def train(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
                                        epoch, config, run=run)
 
             if master_process:
-                save_dir = f"{checkpoint_dir}/qwen2.5-0.5b-samsum-lora-ddp-epoch{epoch}"
+                save_dir = checkpoint_path(config, epoch)
                 adapter = model.module if ddp else model
                 adapter.save_pretrained(save_dir)
                 tokenizer.save_pretrained(save_dir)
+                settings = experiment_config(config, lora_config, dtype, world_size)
+                (save_dir / "training_config.json").write_text(json.dumps(settings, indent=2) + "\n")
                 print(f"Saved model and tokenizer to {save_dir}")
                 if val_loss < best_loss:
                     best_loss = val_loss
-                    (checkpoint_dir / "best.txt").write_text(Path(save_dir).name + "\n")
+                    (checkpoint_dir / "best.txt").write_text(save_dir.name + "\n")
                     print(f"Best epoch so far: {epoch} (validation loss {best_loss:.4f})")
                     if run is not None:
                         run.summary.update({"best_epoch": epoch, "best_eval_loss": best_loss})
