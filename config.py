@@ -26,6 +26,15 @@ class TrainingConfig:
     gradient_checkpointing: bool = False
     attn_implementation: str | None = None
 
+    def __post_init__(self):
+        for field in ("per_gpu_batch_size", "grad_accumulation_steps", "max_seq_len",
+                      "num_epochs", "eval_interval", "generation_batch_size"):
+            value = getattr(self, field)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{field} must be a positive integer")
+        if not 0 <= self.warmup_fraction <= 1:
+            raise ValueError("warmup_fraction must be in [0, 1]")
+
     def effective_batch_size(self, world_size: int) -> int:
         return self.per_gpu_batch_size * world_size * self.grad_accumulation_steps
 
@@ -60,6 +69,14 @@ class LoRAConfig:
     lora_alpha: int = 32
     lora_dropout: float = 0.05
     bias: str = "none"
+
+    def __post_init__(self):
+        if type(self.r) is not int or self.r <= 0:
+            raise ValueError("r must be a positive integer")
+        if not 0 <= self.lora_dropout < 1:
+            raise ValueError("lora_dropout must be in [0, 1)")
+        if not self.target_modules or not all(self.target_modules):
+            raise ValueError("Specify at least one nonempty target module")
 
     @property
     def scaling(self) -> float:
