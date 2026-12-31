@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from peft import LoraConfig as PeftLoraConfig, TaskType
+
 
 QWEN_2_5_0_5B = "Qwen/Qwen2.5-0.5B-Instruct"
 QWEN_3_30B_A3B = "Qwen/Qwen3-30B-A3B-Instruct-2507"
@@ -44,3 +46,35 @@ QWEN_3_TRAINING_CONFIG = TrainingConfig(
     gradient_checkpointing=True,
     attn_implementation="sdpa",
 )
+
+
+ATTENTION_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
+MLP_MODULES = ("gate_proj", "up_proj", "down_proj")
+
+
+@dataclass(frozen=True)
+class LoRAConfig:
+    target_modules: tuple[str, ...]
+    r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    bias: str = "none"
+
+    @property
+    def scaling(self) -> float:
+        return self.lora_alpha / self.r
+
+    def to_peft_config(self) -> PeftLoraConfig:
+        return PeftLoraConfig(
+            r=self.r,
+            lora_alpha=self.lora_alpha,
+            lora_dropout=self.lora_dropout,
+            bias=self.bias,
+            task_type=TaskType.CAUSAL_LM,
+            target_modules=list(self.target_modules),
+        )
+
+
+QWEN_2_5_LORA_CONFIG = LoRAConfig(target_modules=ATTENTION_MODULES + MLP_MODULES)
+# On Qwen3 the MLP names match all 128 experts in each of 48 layers.
+QWEN_3_LORA_CONFIG = LoRAConfig(target_modules=ATTENTION_MODULES)
