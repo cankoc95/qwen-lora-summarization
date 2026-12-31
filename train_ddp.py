@@ -162,6 +162,21 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
     return val_loss
 
 
+def load_model(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
+    # Each rank loads a complete replica directly onto its assigned device.
+    model = AutoModelForCausalLM.from_pretrained(
+        config.model_name, dtype=dtype, device_map={"": device},
+        attn_implementation=config.attn_implementation,
+    )
+    model.config.use_cache = False
+    model = get_peft_model(model, lora_config.to_peft_config())
+    if config.gradient_checkpointing:
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+    return model
+
+
 def train(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
     ddp = dist.is_initialized()
     rank = dist.get_rank() if ddp else 0
@@ -185,13 +200,8 @@ def train(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
                         collate_fn=collate)
     print(f"Training batches: {len(train_dl)}, validation batches: {len(val_dl)}")
 
-    model = AutoModelForCausalLM.from_pretrained(
-        config.model_name, dtype=dtype, device_map=None if ddp else {"": device}
-    )
-    model.config.use_cache = False
-    model = get_peft_model(model, lora_config.to_peft_config())
+    model = load_model(config, lora_config, device, dtype)
     model.print_trainable_parameters()
-    model.to(device)
     if ddp:
         model = DDP(model, device_ids=[device.index])
 
