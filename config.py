@@ -1,5 +1,6 @@
 """Model presets for SAMSum fine-tuning. Runtime device and rank come from torchrun."""
 
+import argparse
 from dataclasses import dataclass
 
 from peft import LoraConfig as PeftLoraConfig, TaskType
@@ -78,3 +79,27 @@ class LoRAConfig:
 QWEN_2_5_LORA_CONFIG = LoRAConfig(target_modules=ATTENTION_MODULES + MLP_MODULES)
 # On Qwen3 the MLP names match all 128 experts in each of 48 layers.
 QWEN_3_LORA_CONFIG = LoRAConfig(target_modules=ATTENTION_MODULES)
+
+
+MODEL_CONFIGS = {
+    QWEN_2_5_0_5B: (QWEN_2_5_TRAINING_CONFIG, QWEN_2_5_LORA_CONFIG),
+    QWEN_3_30B_A3B: (QWEN_3_TRAINING_CONFIG, QWEN_3_LORA_CONFIG),
+}
+
+
+def get_model_configs(model_name: str) -> tuple[TrainingConfig, LoRAConfig]:
+    try:
+        return MODEL_CONFIGS[model_name]
+    except KeyError:
+        raise ValueError(
+            f"Unsupported model: {model_name}. Choose from: {', '.join(MODEL_CONFIGS)}"
+        ) from None
+
+
+def parse_configs(argv=None) -> tuple[TrainingConfig, LoRAConfig]:
+    parser = argparse.ArgumentParser(description="Train a Qwen LoRA adapter on SAMSum.")
+    parser.add_argument(
+        "--model", choices=tuple(MODEL_CONFIGS), default=QWEN_2_5_0_5B,
+        help="Hugging Face model ID selecting both presets (default: %(default)s)",
+    )
+    return get_model_configs(parser.parse_args(argv).model)
