@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -67,13 +68,10 @@ def tracking_run(config, lora_config, dtype, world_size):
         project=os.getenv("WANDB_PROJECT", "qwen-lora-summarization"),
         mode=os.getenv("WANDB_MODE", "offline"),
         config={
-            "model": config.model_name, "dataset": "knkarthick/samsum", "dtype": str(dtype),
-            "epochs": config.num_epochs, "max_seq_len": config.max_seq_len, "world_size": world_size,
-            "per_gpu_batch_size": config.per_gpu_batch_size, "grad_accumulation_steps": config.grad_accumulation_steps,
-            "effective_batch_size": config.effective_batch_size(world_size),
-            "learning_rate": config.learning_rate, "weight_decay": config.weight_decay,
-            "max_grad_norm": config.max_grad_norm, "eval_interval": config.eval_interval,
-            "scheduler": "cosine", "warmup_fraction": config.warmup_fraction,
+            **experiment_config(config, lora_config, dtype, world_size),
+            # Keep the original dashboard fields for comparisons with earlier runs.
+            "model": config.model_name, "dataset": "knkarthick/samsum",
+            "epochs": config.num_epochs, "scheduler": "cosine",
             "lora_rank": lora_config.r, "lora_alpha": lora_config.lora_alpha,
             "lora_dropout": lora_config.lora_dropout, "target_modules": sorted(lora_config.target_modules),
         },
@@ -127,6 +125,7 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
     updates_per_epoch = math.ceil(num_batches / grad_acc_steps)
     optimizer.zero_grad()
 
+    window_start = perf_counter()
     for step, batch in enumerate(train_data_loader):
         batch = {k: v.to(device) for k, v in batch.items()}
         # Synchronize on the last backward pass of each window, including a short
@@ -148,7 +147,6 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
         for param in model.parameters():
             if param.grad is not None:
                 param.grad.mul_(scale)
-        totals.zero_()
 
         # Record the pre-clipping norm and the LR actually used for this update.
         grad_norm = clip_grad_norm_(model.parameters(), config.max_grad_norm, error_if_nonfinite=True)
@@ -160,6 +158,16 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
         update = step // grad_acc_steps + 1
         global_step = (epoch - 1) * updates_per_epoch + update
         metrics = {"epoch": epoch, "train/loss": train_loss, "train/learning_rate": lr}
+        if run is not None:
+            if totals.is_cuda:
+                torch.cuda.synchronize(device)
+                metrics["gpu/peak_allocated_gib"] = torch.cuda.max_memory_allocated(device) / 2**30
+                metrics["gpu/peak_reserved_gib"] = torch.cuda.max_memory_reserved(device) / 2**30
+            elapsed = perf_counter() - window_start
+            metrics["train/step_time_seconds"] = elapsed
+            # Global supervised tokens per update, excluding validation and logging.
+            metrics["train/tokens_per_second"] = totals[1].item() / elapsed
+        totals.zero_()
         if update % config.eval_interval == 0 or update == updates_per_epoch:
             val_loss = evaluate(model, val_data_loader, device)
             metrics["eval/loss"] = val_loss
@@ -174,6 +182,7 @@ def train_one_epoch(model, optimizer, scheduler, train_data_loader, val_data_loa
             if "eval/loss" in metrics:
                 metrics["eval/perplexity"] = math.exp(val_loss)
             run.log(metrics, step=global_step, commit=True)
+        window_start = perf_counter()
     return val_loss
 
 
@@ -230,7 +239,10 @@ def train(config: TrainingConfig, lora_config: LoRAConfig, device, dtype):
         if master_process:
             print(f"Base validation loss: {baseline:.4f}")
         if run is not None:
-            run.log({"epoch": 0, "eval/loss": baseline, "eval/perplexity": math.exp(baseline)},
+            trainable, total = (model.module if ddp else model).get_nb_trainable_parameters()
+            run.log({"epoch": 0, "eval/loss": baseline, "eval/perplexity": math.exp(baseline),
+                     "train/trainable_parameters": trainable,
+                     "train/trainable_percentage": 100 * trainable / total},
                     step=0, commit=True)
         best_loss = math.inf
         for epoch in range(1, config.num_epochs + 1):
